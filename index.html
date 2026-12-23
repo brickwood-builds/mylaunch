@@ -274,15 +274,29 @@ let editingTileIdx=null;
 let openMenu=null;
 
 const LS_KEY='myLaunchState';
+const SYNC_KEY='myLaunchSync';
+let syncRec=null;     // {uid,json}: the account and content this device last synced
+let loadedJson=null;  // what this page held when it opened
 function loadState(){
   try{
     const saved=localStorage.getItem(LS_KEY)||localStorage.getItem('pcLaunchState');
     state=saved?JSON.parse(saved):JSON.parse(JSON.stringify(DEFAULT_DATA));
   }catch(e){state=JSON.parse(JSON.stringify(DEFAULT_DATA));}
+  try{syncRec=JSON.parse(localStorage.getItem(SYNC_KEY));}catch(e){syncRec=null;}
+  loadedJson=JSON.stringify(getSyncPayload());
+}
+
+// The links and the sync record are always written together, so they stay a matching pair
+// even when the page is open in two browser tabs.
+function writeLocal(){
+  try{
+    localStorage.setItem(LS_KEY,JSON.stringify(state));
+    if(syncRec)localStorage.setItem(SYNC_KEY,JSON.stringify(syncRec));
+  }catch(e){}
 }
 
 function saveState(){
-  try{localStorage.setItem(LS_KEY,JSON.stringify(state));}catch(e){}
+  writeLocal();
   if(window.cloudSave)window.cloudSave();
 }
 
@@ -299,11 +313,37 @@ function applyRemoteState(remote){
   state=remote;
   state.curP=state.profiles[curP]?curP:state.profileOrder[0];
   state.curSize=curSize||'sm';
-  try{localStorage.setItem(LS_KEY,JSON.stringify(state));}catch(e){}
+  writeLocal();
   closeAllMenus();
   document.querySelectorAll('.ctrl-btn').forEach(b=>b.classList.remove('on'));
   renderTabs();render();
   if(state.welcomed)document.getElementById('welcomeBg').classList.remove('show');
+}
+
+// Combine this device's links with the cloud copy, tab by tab. baseJson is what both sides
+// last agreed on (null if never synced): a tab changed on one side only takes that side;
+// a tab changed on both sides is kept twice, so nothing is lost.
+function mergeSync(baseJson,localJson,remoteJson){
+  if(localJson===remoteJson||localJson===baseJson)return remoteJson;
+  if(remoteJson===baseJson)return localJson;
+  const J=JSON.stringify,base=baseJson?JSON.parse(baseJson):null,l=JSON.parse(localJson),r=JSON.parse(remoteJson);
+  const empty=t=>!t.sections.some(s=>s.tiles.length);
+  const first=base&&J(r.profileOrder)===J(base.profileOrder)?l.profileOrder:r.profileOrder;
+  const order=[],profiles={};
+  const keep=(key,tab)=>{order.push(key);profiles[key]=tab;};
+  new Set([...first,...r.profileOrder,...l.profileOrder]).forEach(key=>{
+    const b=base?base.profiles[key]:undefined,lt=l.profiles[key],rt=r.profiles[key];
+    if(J(lt)===J(rt)||J(lt)===J(b)||!lt||(!base&&empty(lt))){if(rt)keep(key,rt);}
+    else if(J(rt)===J(b)||!rt)keep(key,lt);
+    else if(empty(lt))keep(key,rt);
+    else if(empty(rt))keep(key,lt);
+    else{
+      keep(key,rt);
+      keep('tab_'+Date.now()+'_'+order.length,{...lt,label:lt.label+' (copy)'});
+    }
+  });
+  if(!order.length)return remoteJson;
+  return J({...r,profileOrder:order,profiles,welcomed:!!(r.welcomed||l.welcomed)});
 }
 
 function closeAllMenus(){
@@ -315,11 +355,21 @@ document.addEventListener('click',e=>{
   if(!e.target.closest('.tdots')&&!e.target.closest('.tile-menu'))closeAllMenus();
 });
 
+// Web address, or something to look up? "example.com/page" is an address;
+// "what is node.js", "node.js" and "3.5" are searches.
+function toAddress(v){
+  if(/\s/.test(v))return null;
+  if(/^https?:\/\/./i.test(v))return v;
+  const host=v.split(/[\/?#]/)[0].replace(/:\d+$/,'');
+  if(host==='localhost'||/^\d{1,3}(\.\d{1,3}){3}$/.test(host))return 'http://'+v;
+  if(/\.(js|json|html?|css|txt|pdf|docx?|xlsx?|pptx?|exe|jpe?g|png|gif)$/i.test(host))return null;
+  return /^[^@.]+(\.[^@.]+)*\.\p{L}[\p{L}\d-]+$/u.test(host)?'https://'+v:null;
+}
+
 function doSearch(e){
   if(e.key==='Enter'){
     const v=e.target.value.trim();if(!v)return;
-    const url=v.startsWith('http')||v.includes('.')?v:'https://www.google.com/search?q='+encodeURIComponent(v);
-    window.open(url.startsWith('http')?url:'https://'+url);
+    window.open(toAddress(v)||'https://www.google.com/search?q='+encodeURIComponent(v));
     e.target.value='';
   }
 }
@@ -617,9 +667,17 @@ function restoreMissing(){
 }
 
 function clearSavedData(){
-  if(!confirm('This will permanently clear all your saved changes and reload the template defaults. This cannot be undone. Are you sure?'))return;
+  const everywhere=!!window.cloudSignedIn;
+  if(!confirm(everywhere
+    ?'You are signed in, so this clears your links on EVERY device that syncs with your account, not just this one.\n\nThis cannot be undone. To keep a copy, press Cancel and use "Export backup" first. To clear only this device, sign out first.\n\nClear your links everywhere?'
+    :'This clears the links saved on this device and reloads the template defaults. This cannot be undone.\n\nLinks already synced to your account are not deleted, and come back when you are signed in.\n\nClear this device?'))return;
   localStorage.removeItem(LS_KEY);localStorage.removeItem('pcLaunchState');
   state=JSON.parse(JSON.stringify(DEFAULT_DATA));
+  if(!everywhere){
+    // Not an edit to sync: the cloud copy must win when this device next connects
+    loadedJson=JSON.stringify(getSyncPayload());
+    if(syncRec)syncRec.json=loadedJson;
+  }
   saveState();
   editMode=false;
   document.getElementById('editBtn').classList.remove('active');
@@ -758,28 +816,59 @@ const G_ICON='<svg width="14" height="14" viewBox="0 0 48 48"><path fill="#FFC10
 
 if(firebaseConfig.apiKey){
   const V='12.18.0';
-  const [{initializeApp},{getAuth,GoogleAuthProvider,signInWithPopup,signOut,onAuthStateChanged},{getFirestore,doc,setDoc,onSnapshot,serverTimestamp}]=await Promise.all([
+  const [{initializeApp},{getAuth,GoogleAuthProvider,signInWithPopup,signOut,onAuthStateChanged},{getFirestore,doc,runTransaction,onSnapshot,serverTimestamp}]=await Promise.all([
     import(`https://www.gstatic.com/firebasejs/${V}/firebase-app.js`),
     import(`https://www.gstatic.com/firebasejs/${V}/firebase-auth.js`),
     import(`https://www.gstatic.com/firebasejs/${V}/firebase-firestore.js`)
   ]);
   const app=initializeApp(firebaseConfig),auth=getAuth(app),db=getFirestore(app);
-  let user=null,ref=null,unsub=null,lastJson=null,timer=null,ready=false;
+  let user=null,ref=null,unsub=null,timer=null,busy=false,cloudJson=null,restored=null;
 
   acct.classList.add('ready');
   document.getElementById('syncTip').style.display='block';
 
-  function push(){
-    if(!ref||!ready)return;
-    const json=JSON.stringify(getSyncPayload());
-    if(json===lastJson){setDot('ok','Synced');return;}
-    if(json.length>900000){setDot('err','Too large to sync (uploaded images?) — saved on this device only');return;}
-    lastJson=json;setDot('busy','Saving…');
-    setDoc(ref,{json,updated:serverTimestamp()})
-      .then(()=>setDot('ok','Synced'))
-      .catch(e=>{console.error(e);setDot('err','Sync failed: '+e.code);});
+  const localJson=()=>JSON.stringify(getSyncPayload());
+  function baseJson(){
+    if(syncRec)return syncRec.uid===user.uid?syncRec.json:localJson(); // other account: its cloud copy wins
+    return restored?loadedJson:null; // signed in before sync records existed / first sign-in here
   }
-  window.cloudSave=()=>{clearTimeout(timer);if(user){setDot('busy','Saving…');timer=setTimeout(push,700);}};
+  const inSync=()=>!!syncRec&&syncRec.uid===user.uid&&syncRec.json===localJson()&&cloudJson===syncRec.json;
+  function later(ms){clearTimeout(timer);timer=setTimeout(sync,ms);}
+
+  // Read the cloud copy, combine it with this device's, and write the result in one step,
+  // so neither side overwrites changes it has not seen.
+  async function sync(){
+    if(!ref||busy)return;
+    if(inSync()){setDot('ok','Synced');return;}
+    busy=true;setDot('busy','Saving…');
+    const myRef=ref,uid=user.uid,base=baseJson(),local=localJson();
+    let retry=0;
+    try{
+      const result=await runTransaction(db,async tx=>{
+        const snap=await tx.get(myRef),remote=snap.exists()?snap.data().json:null;
+        const merged=remote===null?local:mergeSync(base,local,remote);
+        if(merged!==remote){
+          if(merged.length>900000)throw {code:'too-large'};
+          tx.set(myRef,{json:merged,updated:serverTimestamp()});
+        }
+        return merged;
+      });
+      if(ref===myRef){
+        const now=localJson(),next=mergeSync(local,now,result); // keeps edits made while saving
+        cloudJson=result;syncRec={uid,json:result};
+        if(next!==now)applyRemoteState(JSON.parse(next));else writeLocal();
+        if(inSync())setDot('ok','Synced');else retry=100;
+      }else retry=100;
+    }catch(e){
+      if(e.code==='too-large')setDot('err','Too large to sync (uploaded images?) — saved on this device only');
+      else if(e.code==='permission-denied'){console.error(e);setDot('err','Sync failed: '+e.code);}
+      else{console.error(e);setDot('err','Not synced yet — saved on this device, will keep trying');retry=15000;}
+    }
+    busy=false;
+    if(retry&&ref)later(retry);
+  }
+  window.cloudSave=()=>{if(user){setDot('busy','Saving…');later(700);}};
+  window.addEventListener('online',()=>{if(user)later(500);});
 
   window.cloudAcctClick=()=>{
     if(!user){signInWithPopup(auth,new GoogleAuthProvider()).catch(e=>{if(e.code!=='auth/popup-closed-by-user')alert('Sign-in failed: '+e.message);});}
@@ -787,7 +876,9 @@ if(firebaseConfig.apiKey){
   };
 
   onAuthStateChanged(auth,u=>{
-    user=u;ready=false;lastJson=null;
+    user=u;cloudJson=null;clearTimeout(timer);
+    window.cloudSignedIn=!!u;
+    if(restored===null)restored=!!u;
     if(unsub){unsub();unsub=null;}
     if(!u){
       ref=null;
@@ -802,17 +893,9 @@ if(firebaseConfig.apiKey){
     setDot('busy','Loading…');
     unsub=onSnapshot(ref,snap=>{
       if(snap.metadata.hasPendingWrites)return;
-      if(!snap.exists()){
-        if(snap.metadata.fromCache)return;   // wait for the server before deciding
-        // first sign-in: upload what's on this device
-        ready=true;push();return;
-      }
-      const json=snap.data().json;
-      if(json!==lastJson){
-        lastJson=json;
-        try{applyRemoteState(JSON.parse(json));}catch(e){console.error(e);}
-      }
-      ready=true;setDot('ok','Synced');
+      if(!snap.exists()&&snap.metadata.fromCache)return; // wait for the server before deciding
+      cloudJson=snap.exists()?snap.data().json:null;
+      sync();
     },e=>{console.error(e);setDot('err','Sync error: '+e.code);});
   });
 }
